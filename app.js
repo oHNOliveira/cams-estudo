@@ -1,8 +1,8 @@
 import { answerCard, nextIntervalLabels, today } from "./scheduler.js";
 
-let REPO = "oHNOliveira/cams-estudo-dados", BRANCH = "main";
-try { REPO = JSON.parse(localStorage.getItem("cams.repo")) || REPO; BRANCH = JSON.parse(localStorage.getItem("cams.branch")) || BRANCH; } catch {}
-const API = "https://api.github.com/repos/" + REPO;
+// os dados ficam numa base Firebase; cada aparelho entra com a chave criada pelo Mac (nunca caduca)
+let DB = "https://ankilike-b9a92-default-rtdb.firebaseio.com";
+try { DB = JSON.parse(localStorage.getItem("cams.db")) || DB; } catch {}
 const LS = {
   get(k, d) { try { const v = localStorage.getItem("cams." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem("cams." + k, JSON.stringify(v)); return true; } catch { return false; } },
@@ -11,7 +11,7 @@ const LS = {
 
 const $ = (s) => document.querySelector(s);
 const state = {
-  token: LS.get("token", ""),
+  key: LS.get("chave", ""),
   device: LS.get("device", "") || (() => { const d = "d" + Math.random().toString(36).slice(2, 8); LS.set("device", d); return d; })(),
   base: null,          // cards.json {meta, cards}
   media: {},           // name -> object URL (images kept in Cache Storage)
@@ -264,80 +264,51 @@ function addFlag(cid, flag, note) {
 }
 function alertBox(msg) { const el = $("#toast"); el.textContent = msg; el.hidden = false; clearTimeout(alertBox.t); alertBox.t = setTimeout(() => (el.hidden = true), 6000); }
 
-// ---------- GitHub sync ----------
-async function gh(path, opts = {}) {
-  const r = await fetch(API + path, { ...opts, cache: "no-store",
-    headers: { Authorization: "Bearer " + state.token, Accept: opts.raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28", ...(opts.headers || {}) } });
-  if (r.status === 429 || (r.status === 403 && (r.headers.get("x-ratelimit-remaining") === "0" || r.headers.get("retry-after"))))
-    throw new Error("O GitHub pediu para esperar um pouco. As respostas ficam no aparelho; tenta Guardar daqui a uns minutos.");
-  if (r.status === 401 || r.status === 403) throw new Error("O código de acesso não funciona. Volta a configurar.");
-  return r;
+// ---------- sync (Firebase) ----------
+async function db(path, opts = {}) {
+  let r;
+  try { r = await fetch(DB + "/k/" + state.key + path + ".json", { cache: "no-store", ...opts }); }
+  catch { throw new Error("Sem ligação ao servidor. As respostas ficam no aparelho; tenta Guardar daqui a pouco."); }
+  if (r.status === 401 || r.status === 403) throw new Error("Esta chave não funciona. Pede no Mac a chave nova.");
+  if (!r.ok) throw new Error("O servidor não respondeu (" + r.status + "). Tenta Guardar daqui a pouco.");
+  return r.json();
 }
-function utf8ToB64(str) { const bytes = new TextEncoder().encode(str); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); }
-function b64ToUtf8(b64) { const bin = atob(b64.replace(/\n/g, "")); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i); return new TextDecoder().decode(bytes); }
 
 let syncTimer = null;
 function scheduleSync() { renderStatus(); clearTimeout(syncTimer); syncTimer = setTimeout(sync, 20000); }
 
 async function sync() {
-  if (state.syncing || !state.token) return;
+  if (state.syncing || !state.key) return;
   clearTimeout(syncTimer);
   if (!navigator.onLine) { state.syncError = state.unpushed.length ? "Sem internet: as respostas ficam guardadas no aparelho" : ""; renderStatus(); return; }
   state.syncing = true; state.syncError = ""; renderStatus();
   try {
-    // a. send this device's new answers as one new small file
+    // a. send this device's new answers as one new entry (texto JSON, igual ao que o Mac lê)
     const toSend = state.events.filter((e) => state.unpushed.includes(e.id));
     if (toSend.length) {
-      const name = "phone/" + state.device + "-" + Date.now() + ".json";
-      const put = await gh("/contents/" + name, { method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: "Respostas " + state.device, content: utf8ToB64(JSON.stringify({ events: toSend })), branch: BRANCH }) });
-      if (!put.ok) throw new Error("O GitHub recusou guardar (" + put.status + ").");
-      // pfiles guarda só os ids de cada ficheiro; as respostas em si ficam uma vez só, em cams.events
-      const files = LS.get("pfiles", {}); files[name.slice(6)] = toSend.map((e) => e.id); LS.set("pfiles", files);
+      const name = state.device + "-" + Date.now();
+      await db("/phone/" + name, { method: "PUT", body: JSON.stringify(JSON.stringify({ events: toSend })) });
       const sent = new Set(toSend.map((e) => e.id));
       state.unpushed = state.unpushed.filter((id) => !sent.has(id));
       saveEvents();
     }
-    // b. read the current state of the data at one commit
-    const head = await (await gh("/commits/" + BRANCH)).json();
-    const ref = head.sha;
-    const lr = await gh("/contents/phone?ref=" + ref);
-    if (!lr.ok && lr.status !== 404) throw new Error("O GitHub não respondeu (" + lr.status + "). Tenta Guardar daqui a pouco.");
-    const listing = lr.ok ? await lr.json() : [];   // 404: a pasta phone/ fica vazia quando o Mac aplica tudo
-    const cache = LS.get("pfiles", {}), fresh = {};
-    const known = new Map(state.events.map((e) => [e.id, e]));
-    const fromCache = (n) => { const ids = (cache[n] || []).map((x) => (typeof x === "string" ? x : x.id));
-      return ids.length && ids.every((id) => known.has(id)) ? ids.map((id) => known.get(id)) : null; };
-    for (const f of listing) {
-      if (!f.name.endsWith(".json") || f.name === "pending.json") continue;
-      const c = fromCache(f.name);
-      if (c) { fresh[f.name] = c; continue; }
-      const j = await (await gh("/git/blobs/" + f.sha)).json();
-      fresh[f.name] = JSON.parse(b64ToUtf8(j.content)).events || [];
+    // b. answers still waiting for the Mac = entries still in phone/, plus anything not yet sent
+    const listing = (await db("/phone")) || {};
+    const waiting = new Map();
+    for (const txt of Object.values(listing)) {
+      try { for (const e of JSON.parse(txt).events || []) waiting.set(e.id, e); } catch {}
     }
-    const mr = await gh("/contents/cards.json?ref=" + ref);
-    const meta = mr.ok ? await mr.json() : null;
-    if (meta && meta.sha && meta.sha !== LS.get("baseSha", "")) {
-      const raw = await (await gh("/contents/cards.json?ref=" + ref, { raw: true })).text();
+    state.events = [...waiting.values(), ...state.events.filter((e) => state.unpushed.includes(e.id) && !waiting.has(e.id))];
+    saveEvents();
+    // c. cards: only download when the Mac sent a new version
+    const ver = await db("/cardsVersion");
+    if (ver && ver !== LS.get("baseSha", "")) {
+      const raw = await db("/cards");
       const parsed = JSON.parse(raw);
       try { localStorage.setItem("cams.base", raw); } catch { throw new Error("O aparelho não tem espaço para os cartões."); }
-      state.base = parsed; LS.set("baseSha", meta.sha); state.lb = null;
+      state.base = parsed; LS.set("baseSha", ver); state.lb = null;
     }
-    // c. answers still waiting for the Mac = files still in phone/, plus anything not yet sent
-    // a file just sent may not show in the listing for a few seconds: keep it meanwhile
-    for (const n of Object.keys(cache)) {
-      const ts = +(n.split("-").pop().replace(".json", "")) || 0;
-      const c = fromCache(n);
-      if (!fresh[n] && c && n.startsWith(state.device + "-") && Date.now() - ts < 120000) fresh[n] = c;
-    }
-    LS.set("pfiles", Object.fromEntries(Object.entries(fresh).map(([n, evs]) => [n, evs.map((e) => e.id)])));
-    // o mesmo envio pode estar em dois ficheiros (resposta do GitHub perdida): cada id conta uma vez
-    const waiting = [...new Map(Object.values(fresh).flat().map((e) => [e.id, e])).values()];
-    const ids = new Set(waiting.map((e) => e.id));
-    state.events = [...waiting, ...state.events.filter((e) => state.unpushed.includes(e.id) && !ids.has(e.id))];
-    saveEvents();
-    await syncMedia(ref);
+    await syncMedia();
     state.lastSync = Date.now(); LS.set("lastSync", state.lastSync);
   } catch (e) {
     state.syncError = navigator.onLine ? (e.message || "Não consegui guardar.") : "Sem internet: as respostas ficam guardadas no aparelho";
@@ -358,15 +329,14 @@ async function loadMedia() {
     }
   } catch {}
 }
-async function syncMedia(ref) {
-  const r = await gh("/contents/media?ref=" + ref);
-  if (!r.ok) return;
-  const list = await r.json();
+async function syncMedia() {
+  const index = (await db("/mediaIndex")) || {};
   let c; try { c = await caches.open(MEDIA_CACHE); } catch { return; }
-  for (const f of list) {
+  for (const [k, f] of Object.entries(index)) {
     if (state.media[f.name] && LS.get("msha." + f.name, "") === f.sha) continue;
-    const j = await (await gh("/git/blobs/" + f.sha)).json();
-    const bin = atob(j.content.replace(/\n/g, "")); const bytes = new Uint8Array(bin.length);
+    const b64 = await db("/media/" + k);
+    if (!b64) continue;
+    const bin = atob(b64); const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const ext = f.name.split(".").pop().toLowerCase();
     const type = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", svg: "image/svg+xml", webp: "image/webp" }[ext] || "application/octet-stream";
@@ -378,25 +348,25 @@ async function syncMedia(ref) {
 }
 
 // ---------- setup ----------
-function readTokenFromHash() {
-  const m = location.hash.match(/codigo=([A-Za-z0-9_]+)/);
-  if (m) { state.token = m[1]; LS.set("token", state.token); history.replaceState(null, "", location.pathname); }
+function readKeyFromHash() {
+  const m = location.hash.match(/chave=([A-Za-z0-9_-]+)/);
+  if (m) { state.key = m[1]; LS.set("chave", state.key); history.replaceState(null, "", location.pathname); }
 }
 async function saveSetup() {
-  const v = $("#token-input").value.trim();
+  const v = $("#token-input").value.trim().replace(/^.*chave=/, "");
   if (!v) return;
-  state.token = v; LS.set("token", v);
+  state.key = v;
   $("#setup-msg").textContent = "A verificar…";
   try {
-    const r = await gh("");
-    if (!r.ok) throw new Error();
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(v) || !(await db("/cardsVersion"))) throw new Error();
+    LS.set("chave", v); LS.del("token");
     $("#setup-msg").textContent = "";
     boot();
-  } catch { state.token = ""; LS.del("token"); $("#setup-msg").textContent = "Este código não funciona. Confirma que o copiaste inteiro."; }
+  } catch { state.key = ""; $("#setup-msg").textContent = "Esta chave não funciona. No Mac, carrega em “Copiar a chave do CAMS” e tenta outra vez."; }
 }
 
 async function boot() {
-  if (!state.token) { show("setup"); return; }
+  if (!state.key) { show("setup"); return; }
   loadBase();
   LS.del("media");
   await loadMedia();
@@ -408,7 +378,7 @@ async function boot() {
 $("#setup-save").onclick = saveSetup;
 $("#setup-paste").onclick = async () => {
   try { const t = (await navigator.clipboard.readText()).trim(); $("#token-input").value = t; saveSetup(); }
-  catch { $("#setup-msg").textContent = "Não consegui ler o código. Toca na caixa, escolhe Colar e depois Entrar."; }
+  catch { $("#setup-msg").textContent = "Não consegui ler a chave. Toca na caixa, escolhe Colar e depois Entrar."; }
 };
 $("#show-btn").onclick = reveal;
 document.querySelectorAll("#answer-bar button").forEach((b) => (b.onclick = () => answer(+b.dataset.r)));
@@ -428,5 +398,5 @@ window.addEventListener("online", () => sync());
 document.addEventListener("visibilitychange", () => { sync(); });
 setInterval(() => { if (!$("#study").hidden && !state.current && state.base) nextQuestion(); }, 30000);
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
-readTokenFromHash();
+readKeyFromHash();
 boot();
